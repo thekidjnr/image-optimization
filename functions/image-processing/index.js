@@ -66,7 +66,9 @@ function getR2Source() {
 const MASTER_MAX = 2560;
 const MASTER_MIN_BYTES = 1.5 * 1024 * 1024; // smaller originals are quick to fetch as they are
 const MASTER_FORMATS = new Set(["jpeg", "png", "webp", "heif", "tiff"]);
-const masterKey = (key) => `_masters/${key}`;
+// v2: the shorter side is MASTER_MAX ("outside"). The first masters fitted inside a 2560 square, so a
+// portrait's was ~1700px wide and its 2400px full-screen size came out soft; those are left to expire.
+const masterKey = (key) => `_masters/v2/${key}`;
 
 /** Whether a request can be served from the master: a resize that fits inside it. */
 const fitsMaster = (ops) => {
@@ -93,7 +95,7 @@ async function saveMaster(key, original, metadata, bytes) {
   if (!large || !MASTER_FORMATS.has(metadata.format) || (metadata.pages ?? 1) > 1) return;
   try {
     // Upright (EXIF orientation applied), so a resize from it needs no rotation
-    let master = original.clone().rotate().resize({ width: MASTER_MAX, height: MASTER_MAX, fit: "inside", withoutEnlargement: true });
+    let master = original.clone().rotate().resize({ width: MASTER_MAX, height: MASTER_MAX, fit: "outside", withoutEnlargement: true });
     const contentType = metadata.hasAlpha ? "image/webp" : "image/jpeg";
     master = metadata.hasAlpha ? master.webp({ quality: 90, alphaQuality: 100 }) : master.jpeg({ quality: 90 });
     await s3Client.send(
@@ -182,12 +184,19 @@ exports.handler = async (event) => {
       return sendError(500, "Error downloading original image", error);
     }
   }
-  let transformedImage = Sharp(originalImageBody, {
-    failOn: "none",
-    animated: true,
-  });
-  // Get image orientation to rotate if needed
-  const imageMetadata = await transformedImage.metadata();
+  let transformedImage;
+  let imageMetadata;
+  try {
+    transformedImage = Sharp(originalImageBody, {
+      failOn: "none",
+      animated: true,
+    });
+    // Get image orientation to rotate if needed
+    imageMetadata = await transformedImage.metadata();
+  } catch (error) {
+    // Not an image sharp can read (a camera RAW, a truncated upload): a handled error, not a crash
+    return sendError(415, "Unsupported image", error);
+  }
   // First resize from an original: save the master alongside, so the next sizes skip the download
   const savingMaster =
     source === "original" && fitsMaster(operationsJSON)
@@ -203,8 +212,9 @@ exports.handler = async (event) => {
       resizingOptions.width = parseInt(operationsJSON["width"]);
     if (operationsJSON["height"])
       resizingOptions.height = parseInt(operationsJSON["height"]);
-    if (resizingOptions)
-      transformedImage = transformedImage.resize(resizingOptions);
+    // Never larger than the image itself: an upscale is only a bigger file of the same picture
+    if (resizingOptions.width || resizingOptions.height)
+      transformedImage = transformedImage.resize({ ...resizingOptions, withoutEnlargement: true });
     // check if rotation is needed
     if (imageMetadata.orientation) transformedImage = transformedImage.rotate();
     // check if formatting is requested
