@@ -1,6 +1,12 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: MIT-0
 
+// cloudfront-js-2.0 (for the KeyValueStore). The store's id is filled in by the CDK stack.
+import crypto from 'crypto';
+import cf from 'cloudfront';
+
+var signingStore = cf.kvs('__KVS_ID__');
+
 // Lenslyst: the largest size served, the same as the resizer's saved master (MASTER_MAX), so every
 // size renders from that and never from the original. Widths and heights also round up to a
 // multiple of 8 (all the apps' sizes already are): without both, each of thousands of sizes was
@@ -10,11 +16,46 @@ function dimension(value) {
     return Math.min(MAX_DIMENSION, Math.ceil(value / 8) * 8);
 }
 
-function handler(event) {
+// Lenslyst: watermarks. The image Lambda watermarks a watermarked gallery's photos whatever the URL
+// says; the `nowm` op is the only way past it, and it's only added here, for:
+//   t=<workspaceId>.<expiry>.<sig>  a creator's dashboard token (lens_server lib/watermark), for
+//                                   any photo under that workspace until expiry (unix seconds)
+//   s=<sig>                         one photo's signature: a gallery cover, a portfolio photo
+// Both are HMAC-SHA256, base64url, with the secret in the KeyValueStore (imageSigningSecret).
+// Anything else, or a wrong value, is dropped like any unknown parameter: the request is then
+// served watermarked, and a viewer can't reach the clean copies cached under the nowm path.
+function sign(secret, message) {
+    return crypto.createHmac('sha256', secret).update(message).digest('base64url');
+}
+
+async function cleanAllowed(key, token, signature) {
+    if (!token && !signature) return false;
+    var secret;
+    try {
+        secret = await signingStore.get('imageSigningSecret');
+    } catch (e) {
+        return false;
+    }
+    if (!secret) return false;
+    if (signature && signature === sign(secret, 'k:' + key)) return true;
+    if (token) {
+        var parts = token.split('.');
+        if (parts.length !== 3) return false;
+        var expiry = parseInt(parts[1]);
+        if (isNaN(expiry) || expiry * 1000 < Date.now()) return false;
+        if (key.indexOf('workspaces/' + parts[0] + '/') !== 0) return false;
+        return parts[2] === sign(secret, 'w:' + parts[0] + '.' + parts[1]);
+    }
+    return false;
+}
+
+async function handler(event) {
     var request = event.request;
     var originalImagePath = request.uri;
     //  validate, process and normalize the requested operations in query parameters
     var normalizedOperations = {};
+    var token = null;
+    var signature = null;
     if (request.querystring) {
         Object.keys(request.querystring).forEach(operation => {
             switch (operation.toLowerCase()) {
@@ -61,6 +102,12 @@ function handler(event) {
                         }
                     }
                     break;
+                case 't':
+                    if (request.querystring[operation]['value']) token = request.querystring[operation]['value'];
+                    break;
+                case 's':
+                    if (request.querystring[operation]['value']) signature = request.querystring[operation]['value'];
+                    break;
                 default: break;
             }
         });
@@ -71,12 +118,16 @@ function handler(event) {
     if (!normalizedOperations.width && !normalizedOperations.height) {
         normalizedOperations['width'] = MAX_DIMENSION.toString();
     }
+    if (await cleanAllowed(originalImagePath.replace(/^\//, ''), token, signature)) {
+        normalizedOperations['nowm'] = '1';
+    }
     // put them in order
     var normalizedOperationsArray = [];
     if (normalizedOperations.format) normalizedOperationsArray.push('format='+normalizedOperations.format);
     if (normalizedOperations.quality) normalizedOperationsArray.push('quality='+normalizedOperations.quality);
     if (normalizedOperations.width) normalizedOperationsArray.push('width='+normalizedOperations.width);
     if (normalizedOperations.height) normalizedOperationsArray.push('height='+normalizedOperations.height);
+    if (normalizedOperations.nowm) normalizedOperationsArray.push('nowm=1');
     request.uri = originalImagePath + '/' + normalizedOperationsArray.join(',');
     // remove query strings
     request['querystring'] = {};

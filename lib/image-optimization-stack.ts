@@ -20,6 +20,7 @@ import { CfnDistribution } from "aws-cdk-lib/aws-cloudfront";
 import { Construct } from "constructs";
 import { getOriginShieldRegion } from "./origin-shield";
 import { LayerVersion } from "aws-cdk-lib/aws-lambda";
+import { readFileSync } from "fs";
 
 // Stack Parameters
 
@@ -309,11 +310,25 @@ export class ImageOptimizationStack extends Stack {
       })
     );
 
+    // Lenslyst: the secret that signs creators' clean-image tokens and per-photo signatures
+    // (watermarks, see functions/url-rewrite). Created empty: the secret is put in once by hand,
+    // `aws cloudfront-keyvaluestore put-key --key imageSigningSecret`, with the same value as
+    // lens_server's IMAGE_SIGNING_SECRET, so it never sits in this repo or the template.
+    const imageSigningStore = new cloudfront.KeyValueStore(this, "ImageSigningStore", {
+      comment: "Lenslyst image signing secret (watermarks)",
+    });
+    new CfnOutput(this, "ImageSigningStoreArn", {
+      description: "KeyValueStore holding imageSigningSecret",
+      value: imageSigningStore.keyValueStoreArn,
+    });
+
     // Create a CloudFront Function for url rewrites
     const urlRewriteFunction = new cloudfront.Function(this, "urlRewrite", {
-      code: cloudfront.FunctionCode.fromFile({
-        filePath: "functions/url-rewrite/index.js",
-      }),
+      code: cloudfront.FunctionCode.fromInline(
+        readFileSync("functions/url-rewrite/index.js", "utf8").replace("__KVS_ID__", imageSigningStore.keyValueStoreId)
+      ),
+      runtime: cloudfront.FunctionRuntime.JS_2_0,
+      keyValueStore: imageSigningStore,
       functionName: `urlRewriteFunction${this.node.addr}`,
     });
 

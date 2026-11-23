@@ -108,6 +108,137 @@ async function saveMaster(key, original, metadata, bytes) {
 
 const isNotFound = (err) => err && (err.name === "NoSuchKey" || err.name === "NotFound" || err.$metadata?.httpStatusCode === 404);
 
+// Lenslyst: watermarks. Clients know every photo's key, so a watermark they asked for in the URL
+// could be dropped by deleting the parameter: the watermark is decided here, from the gallery's
+// manifest, whatever the request says. lens_server (lib/watermark) writes the manifest to the S3
+// originals bucket at watermarks/galleries/<galleryId>.json while a gallery is watermarked, and
+// removes it when it's turned off; the mark itself is a ready-made PNG (drawn in the dashboard,
+// already tinted) at the manifest's `image` key. Only the `nowm` op skips it, and url-rewrite only
+// adds that for a valid creator token or per-photo signature.
+// The manifest is read on every render (cache misses only), never kept in memory: a container
+// holding an old "not watermarked" answer after the server flushed the cache would put clean
+// copies straight back into it.
+const WATERMARKED_KEY = /^workspaces\/[a-f0-9]{24}\/galleries\/([a-f0-9]{24})\/files\//;
+const WATERMARK_POSITIONS = new Set(["centre", "corner", "tiled"]);
+// Sizes as a share of the photo's shorter side, times the studio's size (manifest.scale, 0.5 to 2),
+// and never wider or taller than 95% of the photo. lens_dashboard's watermark preview
+// (lib/watermark.ts) draws with the same numbers, so what creators see is what clients get.
+const WATERMARK_GEOMETRY = {
+  centre: { maxWidth: 0.55, maxHeight: 0.25 },
+  corner: { maxWidth: 0.22, maxHeight: 0.09, margin: 0.04 },
+  tiled: { maxWidth: 0.24, maxHeight: 0.1, angle: -24, spacingX: 1.5, spacingY: 2 },
+};
+
+/** An object from the S3 originals buckets (production, then development), or null when neither has it */
+async function readOriginalsObject(key) {
+  const buckets = [S3_ORIGINAL_IMAGE_BUCKET, process.env.secondaryBucketName].filter(Boolean);
+  for (const bucket of buckets) {
+    try {
+      const out = await s3Client.send(new GetObjectCommand({ Bucket: bucket, Key: key }));
+      return Buffer.from(await out.Body.transformToByteArray());
+    } catch (err) {
+      if (isNotFound(err) || err?.name === "AccessDenied") continue;
+      throw err;
+    }
+  }
+  return null;
+}
+
+/** The watermark for this photo, or null. Throws when it can't tell: a clean copy is never the fallback. */
+async function watermarkFor(key) {
+  const match = key.match(WATERMARKED_KEY);
+  if (!match) return null;
+  const body = await readOriginalsObject(`watermarks/galleries/${match[1]}.json`);
+  if (!body) return null;
+  const manifest = JSON.parse(body.toString("utf8"));
+  if (!manifest?.image || !WATERMARK_POSITIONS.has(manifest.position)) throw new Error(`Bad watermark manifest for ${key}`);
+  const opacity = Math.min(1, Math.max(0.05, Number(manifest.opacity) || 0.4));
+  const scale = Math.min(2, Math.max(0.5, Number(manifest.scale) || 1));
+  return { image: manifest.image, position: manifest.position, opacity, scale };
+}
+
+// Marks, overlays: small, and the same few over and over (one studio's mark, a handful of sizes)
+const markCache = new Map(); // `${image}|${opacity}` -> Promise<{ data, info }> with opacity applied
+const overlayCache = new Map(); // `${image}|${opacity}|${scale}|${position}|${w}x${h}` -> Promise<composite options>
+function remember(cache, key, make, max) {
+  if (!cache.has(key)) {
+    if (cache.size >= max) cache.delete(cache.keys().next().value);
+    const made = make();
+    made.catch(() => cache.delete(key));
+    cache.set(key, made);
+  }
+  return cache.get(key);
+}
+
+const TRANSPARENT = { r: 0, g: 0, b: 0, alpha: 0 };
+
+function markAt(wm) {
+  return remember(markCache, `${wm.image}|${wm.opacity}`, async () => {
+    const png = await readOriginalsObject(wm.image);
+    if (!png) throw new Error(`Watermark image ${wm.image} is missing`);
+    const { data, info } = await Sharp(png).ensureAlpha().raw().toBuffer({ resolveWithObject: true });
+    for (let i = 3; i < data.length; i += 4) data[i] = Math.round(data[i] * wm.opacity);
+    return { data, info };
+  }, 20);
+}
+
+/** The mark scaled into a box (a share of the shorter side, times the size, inside the photo), as a PNG with its size */
+async function scaledMark(wm, width, height, box) {
+  const { data, info } = await markAt(wm);
+  const short = Math.min(width, height);
+  const boxW = Math.min(short * box.maxWidth * wm.scale, width * 0.95);
+  const boxH = Math.min(short * box.maxHeight * wm.scale, height * 0.95);
+  return Sharp(data, { raw: info })
+    .resize({ width: Math.max(8, Math.round(boxW)), height: Math.max(8, Math.round(boxH)), fit: "inside" })
+    .png()
+    .toBuffer({ resolveWithObject: true });
+}
+
+/** What to composite over a width x height photo */
+function overlayFor(wm, width, height) {
+  return remember(overlayCache, `${wm.image}|${wm.opacity}|${wm.scale}|${wm.position}|${width}x${height}`, async () => {
+    const short = Math.min(width, height);
+    const g = WATERMARK_GEOMETRY[wm.position];
+    if (wm.position === "centre") {
+      const { data } = await scaledMark(wm, width, height, g);
+      return [{ input: data, gravity: "centre" }];
+    }
+    if (wm.position === "corner") {
+      const { data, info } = await scaledMark(wm, width, height, g);
+      const margin = Math.round(short * g.margin);
+      return [{ input: data, left: Math.max(0, width - info.width - margin), top: Math.max(0, height - info.height - margin) }];
+    }
+    // Tiled: the mark at an angle, in a staggered grid. One tile holds two marks (top left and
+    // bottom right cells) so the rows alternate when sharp repeats it.
+    const mark = await scaledMark(wm, width, height, g);
+    const rotated = await Sharp(mark.data).rotate(g.angle, { background: TRANSPARENT }).png().toBuffer({ resolveWithObject: true });
+    const cellW = Math.round(rotated.info.width * g.spacingX);
+    const cellH = Math.round(rotated.info.height * g.spacingY);
+    if (cellW > width || cellH > height) {
+      // Too small a photo for even one cell: one mark in the middle, inside the photo (turning it
+      // makes it wider and taller)
+      if (rotated.info.width <= width && rotated.info.height <= height) return [{ input: rotated.data, gravity: "centre" }];
+      const fitted = await Sharp(rotated.data).resize({ width, height, fit: "inside" }).png().toBuffer();
+      return [{ input: fitted, gravity: "centre" }];
+    }
+    const offsetX = Math.round((cellW - rotated.info.width) / 2);
+    const offsetY = Math.round((cellH - rotated.info.height) / 2);
+    let tile = await Sharp({ create: { width: cellW * 2, height: cellH * 2, channels: 4, background: TRANSPARENT } })
+      .composite([
+        { input: rotated.data, left: offsetX, top: offsetY },
+        { input: rotated.data, left: cellW + offsetX, top: cellH + offsetY },
+      ])
+      .png()
+      .toBuffer();
+    // A large mark: the two-mark tile can be bigger than the photo, which then shows its top left
+    // (as the dashboard's preview does, a CSS background tile)
+    if (cellW * 2 > width || cellH * 2 > height) {
+      tile = await Sharp(tile).extract({ left: 0, top: 0, width: Math.min(cellW * 2, width), height: Math.min(cellH * 2, height) }).png().toBuffer();
+    }
+    return [{ input: tile, tile: true, gravity: "northwest" }];
+  }, 40);
+}
+
 // Where to look for an original, in order. Gallery photos with today's keys: R2 first (most are
 // there), then S3. Everything else — branding, video thumbnails, and gallery photos uploaded before
 // mid-2025 under older keys (photos/..., photos/collections/...), which move to R2 too — S3 first,
@@ -151,7 +282,7 @@ exports.handler = async (event) => {
     !(event.requestContext.http.method === "GET")
   )
     return sendError(400, "Only GET method is supported", event);
-  // An example of expected path is /images/rio/1.jpeg/format=auto,width=100 or /images/rio/1.jpeg/original where /images/rio/1.jpeg is the path of the original image
+  // An example of expected path is (Lenslyst: ops may end in nowm=1, see url-rewrite) /images/rio/1.jpeg/format=auto,width=100 or /images/rio/1.jpeg/original where /images/rio/1.jpeg is the path of the original image
   var imagePathArray = event.requestContext.http.path.split("/");
   // get the requested image operations
   var operationsPrefix = imagePathArray.pop();
@@ -163,6 +294,16 @@ exports.handler = async (event) => {
   const operationsJSON = Object.fromEntries(
     operationsPrefix.split(",").map((operation) => operation.split("="))
   );
+
+  // Watermarked gallery? Decided before anything is rendered; when it can't be told, nothing is
+  let watermark = null;
+  if (!operationsJSON["nowm"]) {
+    try {
+      watermark = await watermarkFor(originalImagePath);
+    } catch (error) {
+      return sendError(503, "Could not check the watermark", error);
+    }
+  }
 
   var startTime = performance.now();
   // The master when there is one and it's big enough, otherwise the original
@@ -189,7 +330,8 @@ exports.handler = async (event) => {
   try {
     transformedImage = Sharp(originalImageBody, {
       failOn: "none",
-      animated: true,
+      // A watermarked photo is one still frame: the mark goes over a single picture
+      animated: !watermark,
     });
     // Get image orientation to rotate if needed
     imageMetadata = await transformedImage.metadata();
@@ -217,6 +359,16 @@ exports.handler = async (event) => {
       transformedImage = transformedImage.resize({ ...resizingOptions, withoutEnlargement: true });
     // check if rotation is needed
     if (imageMetadata.orientation) transformedImage = transformedImage.rotate();
+    // The watermark goes over the finished size: render it, then lay the mark on top
+    if (watermark) {
+      const { data, info } = await transformedImage.raw().toBuffer({ resolveWithObject: true });
+      const overlay = await overlayFor(watermark, info.width, info.height);
+      transformedImage = Sharp(data, { raw: { width: info.width, height: info.height, channels: info.channels } }).composite(overlay);
+      if (!operationsJSON["format"]) {
+        // Raw has no format of its own to fall back on
+        operationsJSON["format"] = contentType === "image/png" ? "png" : "jpeg";
+      }
+    }
     // check if formatting is requested
     if (operationsJSON["format"]) {
       var isLossy = false;
