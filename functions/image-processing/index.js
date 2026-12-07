@@ -8,6 +8,7 @@ const {
 } = require("@aws-sdk/client-s3");
 const { SSMClient, GetParameterCommand } = require("@aws-sdk/client-ssm");
 const Sharp = require("sharp");
+const { isRawKey, rawPreview } = require("./rawPreview");
 
 const s3Client = new S3Client();
 const S3_ORIGINAL_IMAGE_BUCKET = process.env.originalImageBucketName;
@@ -324,6 +325,19 @@ exports.handler = async (event) => {
     } catch (error) {
       return sendError(500, "Error downloading original image", error);
     }
+    // A camera RAW: from here on its embedded JPEG is the original (rawPreview). The master saved
+    // from it below means the RAW itself, often 25-60 MB, is downloaded about once per photo.
+    if (isRawKey(originalImagePath)) {
+      let preview = null;
+      try {
+        preview = await rawPreview(Sharp, originalImageBody);
+      } catch (error) {
+        logError("Could not read the RAW preview", error);
+      }
+      if (!preview) return sendError(415, "No preview in this RAW file", originalImagePath);
+      originalImageBody = preview;
+      contentType = "image/jpeg";
+    }
   }
   let transformedImage;
   let imageMetadata;
@@ -336,13 +350,25 @@ exports.handler = async (event) => {
     // Get image orientation to rotate if needed
     imageMetadata = await transformedImage.metadata();
   } catch (error) {
-    // Not an image sharp can read (a camera RAW, a truncated upload): a handled error, not a crash
-    return sendError(415, "Unsupported image", error);
+    // Not an image sharp can read. It may still be a RAW whose key lost its extension (older
+    // uploads): try its embedded JPEG once. Otherwise (a truncated upload, an unknown format) a
+    // handled error, not a crash.
+    const preview = source === "original" && !isRawKey(originalImagePath) ? await rawPreview(Sharp, originalImageBody).catch(() => null) : null;
+    if (!preview) return sendError(415, "Unsupported image", error);
+    originalImageBody = preview;
+    contentType = "image/jpeg";
+    try {
+      transformedImage = Sharp(originalImageBody, { failOn: "none", animated: false });
+      imageMetadata = await transformedImage.metadata();
+    } catch (again) {
+      return sendError(415, "Unsupported image", again);
+    }
   }
   // First resize from an original: save the master alongside, so the next sizes skip the download
   const savingMaster =
     source === "original" && fitsMaster(operationsJSON)
-      ? saveMaster(originalImagePath, transformedImage, imageMetadata, originalImageBody.byteLength)
+      ? // Always for a RAW, however small its preview: making it again means downloading the RAW
+        saveMaster(originalImagePath, transformedImage, imageMetadata, isRawKey(originalImagePath) ? Infinity : originalImageBody.byteLength)
       : null;
   // variable holding the server timing header value
   var timingLog = `img-download;dur=${parseInt(performance.now() - startTime)};desc=${source}`;
